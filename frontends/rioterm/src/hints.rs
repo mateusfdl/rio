@@ -654,6 +654,7 @@ mod tests {
     use super::*;
     use rio_backend::ansi::CursorShape;
     use rio_backend::config::hints::{HintAction, HintInternalAction, DEFAULT_URL_REGEX};
+    use rio_backend::crosswords::grid::Scroll;
     use rio_backend::crosswords::{Crosswords, CrosswordsSize};
     use rio_backend::event::{VoidListener, WindowId};
     use rio_backend::performer::handler::Processor;
@@ -846,6 +847,19 @@ mod tests {
 
         let texts: Vec<&str> = state.matches().iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, vec!["https://b.co/two"]);
+    }
+
+    #[test]
+    fn hint_mode_matches_the_scrolled_back_viewport() {
+        let mut term = term_with(20, 2, "https://a.co/one\r\n\r\nhttps://b.co/two");
+        term.scroll_display(Scroll::Delta(2));
+
+        let mut state = HintState::new("ab".to_string());
+        state.start(url_hint());
+        state.update_matches(&term);
+
+        let texts: Vec<&str> = state.matches().iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["https://a.co/one"]);
     }
 
     #[test]
