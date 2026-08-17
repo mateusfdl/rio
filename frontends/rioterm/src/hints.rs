@@ -208,43 +208,30 @@ impl HintState {
         regex: &onig::Regex,
         hint: Rc<Hint>,
     ) {
-        // Get the visible area of the terminal
         let grid = &term.grid;
-        let display_offset = grid.display_offset();
-        let visible_lines = grid.screen_lines();
+        let top = Line(-(grid.display_offset() as i32));
+        let bottom = Line(top.0 + grid.screen_lines() as i32 - 1);
 
-        // Scan each visible line for matches
-        for line_idx in 0..visible_lines {
-            let line = Line(line_idx as i32 - display_offset as i32);
-            if line < Line(0) || line.0 >= grid.total_lines() as i32 {
-                continue;
-            }
+        // Scan logical lines, not rows: a link that wraps is one match
+        // and keeps its whole span, even where that span reaches past
+        // the viewport.
+        let mut row = top;
+        while row <= bottom {
+            let line = LogicalLine::at(term, row);
 
-            // Extract text from the line
-            let line_text = self.extract_line_text(term, line);
-
-            // Find all matches in this line. Onig yields (byte_start, byte_end);
-            for (start, end) in regex.find_iter(&line_text) {
-                let start_col = Column(line_text[..start].chars().count());
-                let mut match_text = line_text[start..end].to_string();
-
-                // Apply post-processing if enabled
-                if hint.post_processing {
-                    match_text = post_process_hyperlink_uri(&match_text);
-                }
-
-                let end_col =
-                    Column(start_col.0 + match_text.chars().count().saturating_sub(1));
-
-                let hint_match = HintMatch {
-                    text: match_text,
-                    start: Pos::new(line, start_col),
-                    end: Pos::new(line, end_col),
-                    hint: hint.clone(),
+            // Onig yields byte offsets into the text we handed it.
+            for (start, end) in regex.find_iter(&line.text) {
+                let Some(hint_match) = line.hint_match(start, end, hint.clone()) else {
+                    continue;
                 };
 
-                self.matches.push(hint_match);
+                // Only a match with a cell on screen can carry a label.
+                if hint_match.end.row >= top && hint_match.start.row <= bottom {
+                    self.matches.push(hint_match);
+                }
             }
+
+            row = Line(line.last_row.0 + 1);
         }
     }
 
@@ -311,22 +298,6 @@ impl HintState {
         }
     }
 
-    fn extract_line_text<T: EventListener>(
-        &self,
-        term: &rio_backend::crosswords::Crosswords<T>,
-        line: Line,
-    ) -> String {
-        let grid = &term.grid;
-        let mut text = String::new();
-
-        for col in 0..grid.columns() {
-            let cell = &grid[line][Column(col)];
-            text.push(cell.c());
-        }
-
-        text.trim_end().to_string()
-    }
-
     fn generate_labels(&mut self) {
         self.labels.clear();
         let mut generator = LabelGenerator::new(&self.alphabet);
@@ -356,6 +327,10 @@ const MAX_WRAPPED_ROWS: i32 = 100;
 struct LogicalLine {
     text: String,
     positions: Vec<Pos>,
+
+    /// Last row the line covers, blank tail included. Scans step by
+    /// logical line, so they need it even when the tail holds no text.
+    last_row: Line,
 }
 
 impl LogicalLine {
@@ -406,7 +381,11 @@ impl LogicalLine {
         text.truncate(text.trim_end().len());
         positions.truncate(text.chars().count());
 
-        Self { text, positions }
+        Self {
+            text,
+            positions,
+            last_row: last,
+        }
     }
 
     /// Index into `text` of the char shown at `point`, when the point is
@@ -827,6 +806,46 @@ mod tests {
 
         assert_eq!(hint_match.text, url);
         assert_eq!(hint_match.end, Pos::new(Line(1), Column(14)));
+    }
+
+    #[test]
+    fn hint_mode_matches_a_wrapped_link_once() {
+        let url = "https://kagi.com/aaa/bbb/index.html";
+        let term = term_with(20, 5, url);
+
+        let mut state = HintState::new("ab".to_string());
+        state.start(url_hint());
+        state.update_matches(&term);
+
+        assert_eq!(state.matches().len(), 1);
+        assert_eq!(state.matches()[0].text, url);
+        assert_eq!(state.matches()[0].start, Pos::new(Line(0), Column(0)));
+        assert_eq!(state.matches()[0].end, Pos::new(Line(1), Column(14)));
+        assert_eq!(state.visible_labels().len(), 1);
+    }
+
+    #[test]
+    fn hint_mode_keeps_every_link_of_one_logical_line() {
+        let term = term_with(20, 5, "https://a.co/one and https://b.co/two");
+
+        let mut state = HintState::new("ab".to_string());
+        state.start(url_hint());
+        state.update_matches(&term);
+
+        let texts: Vec<&str> = state.matches().iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["https://a.co/one", "https://b.co/two"]);
+    }
+
+    #[test]
+    fn hint_mode_skips_links_scrolled_into_history() {
+        let term = term_with(20, 2, "https://a.co/one\r\n\r\nhttps://b.co/two");
+
+        let mut state = HintState::new("ab".to_string());
+        state.start(url_hint());
+        state.update_matches(&term);
+
+        let texts: Vec<&str> = state.matches().iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["https://b.co/two"]);
     }
 
     #[test]
