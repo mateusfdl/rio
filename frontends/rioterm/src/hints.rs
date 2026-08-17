@@ -1,6 +1,7 @@
 use rio_backend::config::hints::Hint;
 use rio_backend::crosswords::grid::Dimensions;
 use rio_backend::crosswords::pos::{Column, Line, Pos};
+use rio_backend::crosswords::square::Wide;
 use rio_backend::event::EventListener;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -336,6 +337,149 @@ impl HintState {
     }
 }
 
+/// Maximum number of rows joined into one logical line.
+///
+/// A soft-wrapped line can in principle reach back through the whole
+/// scrollback, so the join is bounded the same way the search bar bounds
+/// its own scan (`screen::hint::MAX_SEARCH_LINES`).
+const MAX_WRAPPED_ROWS: i32 = 100;
+
+/// A row together with every row soft-wrapped onto it, plus the grid
+/// position of each `char` of the text.
+///
+/// Hints have to be matched against the logical line rather than the
+/// row. A URL that wraps is still one link, and matching row by row cuts
+/// it at the row edge and turns its tail into a separate match. Keeping
+/// a position per char is what maps a match in `text` back onto the
+/// grid: byte offsets from the regex engine are not columns, and cells
+/// holding double-width glyphs do not advance one column per char.
+struct LogicalLine {
+    text: String,
+    positions: Vec<Pos>,
+}
+
+impl LogicalLine {
+    /// Build the logical line that `row` belongs to.
+    fn at<T: EventListener>(
+        term: &rio_backend::crosswords::Crosswords<T>,
+        row: Line,
+    ) -> Self {
+        let grid = &term.grid;
+        let anchor = Pos::new(row, Column(0));
+        let first = term
+            .line_search_left(anchor)
+            .row
+            .max(Line(row.0.saturating_sub(MAX_WRAPPED_ROWS)));
+        let last = term
+            .line_search_right(anchor)
+            .row
+            .min(Line(row.0.saturating_add(MAX_WRAPPED_ROWS)));
+
+        let mut text = String::new();
+        let mut positions = Vec::new();
+
+        for row in first.0..=last.0 {
+            let line = Line(row);
+            for col in 0..grid.columns() {
+                let square = grid[line][Column(col)];
+
+                // The second cell of a double-width glyph carries no
+                // char of its own.
+                if matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer) {
+                    continue;
+                }
+
+                // Cells nothing was ever printed to hold NUL, which the
+                // hint regexes expect to see as blanks.
+                let c = match square.c() {
+                    '\0' => ' ',
+                    c => c,
+                };
+
+                text.push(c);
+                positions.push(Pos::new(line, Column(col)));
+            }
+        }
+
+        // Only the last row can carry trailing blanks: a row that wraps
+        // is full by definition.
+        text.truncate(text.trim_end().len());
+        positions.truncate(text.chars().count());
+
+        Self { text, positions }
+    }
+
+    /// Index into `text` of the char shown at `point`, when the point is
+    /// part of this logical line.
+    fn char_at(&self, point: Pos) -> Option<usize> {
+        self.positions.iter().position(|pos| *pos == point)
+    }
+
+    /// Build the match for the byte range `start..end` of `text`.
+    ///
+    /// Post-processing only ever drops chars off the end, so the start
+    /// position carries over and the end position is looked up again
+    /// from whatever length survived.
+    fn hint_match(&self, start: usize, end: usize, hint: Rc<Hint>) -> Option<HintMatch> {
+        let first = self.text[..start].chars().count();
+        let mut text = self.text[start..end].to_string();
+
+        if hint.post_processing {
+            text = post_process_hyperlink_uri(&text);
+        }
+
+        let len = text.chars().count();
+        if len == 0 {
+            return None;
+        }
+
+        Some(HintMatch {
+            text,
+            start: *self.positions.get(first)?,
+            end: *self.positions.get(first + len - 1)?,
+            hint,
+        })
+    }
+}
+
+/// Find the hint match covering `point`, following soft wraps.
+pub fn regex_match_at<T: EventListener>(
+    term: &rio_backend::crosswords::Crosswords<T>,
+    point: Pos,
+    regex: &onig::Regex,
+    hint: Rc<Hint>,
+) -> Option<HintMatch> {
+    let grid = &term.grid;
+    if point.row >= grid.total_lines() as i32 || point.col.0 >= grid.columns() {
+        return None;
+    }
+
+    // A point on the second cell of a double-width glyph belongs to the
+    // glyph itself.
+    let point = if grid[point.row][point.col].wide() == Wide::Spacer {
+        Pos::new(point.row, point.col - 1)
+    } else {
+        point
+    };
+
+    let line = LogicalLine::at(term, point.row);
+    let index = line.char_at(point)?;
+
+    // Onig yields byte offsets into the text we handed it.
+    for (start, end) in regex.find_iter(&line.text) {
+        let first = line.text[..start].chars().count();
+        let last = first + line.text[start..end].chars().count();
+
+        if index < first || index >= last {
+            continue;
+        }
+
+        return line.hint_match(start, end, hint);
+    }
+
+    None
+}
+
 /// Generates hint labels using the specified alphabet
 struct LabelGenerator {
     alphabet: Vec<char>,
@@ -473,8 +617,10 @@ pub fn resolve_path_for_opening(text: &str, cwd: Option<&Path>) -> Option<PathBu
     }
 }
 
-/// Apply post-processing to hyperlink URIs (same as in screen/mod.rs)
-fn post_process_hyperlink_uri(uri: &str) -> String {
+/// Trim a matched URI down to what a link should actually open: drop
+/// trailing delimiters, and cut at a closing bracket that was never
+/// opened, so surrounding prose stays out of the target.
+pub fn post_process_hyperlink_uri(uri: &str) -> String {
     let chars: Vec<char> = uri.chars().collect();
     if chars.is_empty() {
         return String::new();
@@ -527,7 +673,218 @@ fn post_process_hyperlink_uri(uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rio_backend::config::hints::{HintAction, HintInternalAction};
+    use rio_backend::ansi::CursorShape;
+    use rio_backend::config::hints::{HintAction, HintInternalAction, DEFAULT_URL_REGEX};
+    use rio_backend::crosswords::{Crosswords, CrosswordsSize};
+    use rio_backend::event::{VoidListener, WindowId};
+    use rio_backend::performer::handler::Processor;
+
+    fn term_with(cols: usize, rows: usize, input: &str) -> Crosswords<VoidListener> {
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(cols, rows),
+            CursorShape::Block,
+            VoidListener,
+            WindowId::from(0),
+            0,
+            100,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut term, input.as_bytes());
+        term
+    }
+
+    fn url_hint() -> Rc<Hint> {
+        Rc::new(Hint {
+            regex: Some(DEFAULT_URL_REGEX.to_string()),
+            hyperlinks: false,
+            post_processing: true,
+            persist: false,
+            action: HintAction::Action {
+                action: HintInternalAction::Open,
+            },
+            mouse: Default::default(),
+            binding: None,
+        })
+    }
+
+    fn url_regex() -> onig::Regex {
+        onig::Regex::new(DEFAULT_URL_REGEX).unwrap()
+    }
+
+    #[test]
+    fn regex_match_at_joins_wrapped_rows() {
+        let url = "https://kagi.com/aaa/bbb/index.html";
+        let term = term_with(20, 5, url);
+
+        let from_first_row = regex_match_at(
+            &term,
+            Pos::new(Line(0), Column(3)),
+            &url_regex(),
+            url_hint(),
+        )
+        .expect("no match on the first row of the link");
+
+        assert_eq!(from_first_row.text, url);
+        assert_eq!(from_first_row.start, Pos::new(Line(0), Column(0)));
+        assert_eq!(from_first_row.end, Pos::new(Line(1), Column(14)));
+
+        let from_second_row = regex_match_at(
+            &term,
+            Pos::new(Line(1), Column(2)),
+            &url_regex(),
+            url_hint(),
+        )
+        .expect("no match on the wrapped row of the link");
+
+        assert_eq!(from_second_row.text, url);
+        assert_eq!(from_second_row.start, from_first_row.start);
+        assert_eq!(from_second_row.end, from_first_row.end);
+    }
+
+    #[test]
+    fn regex_match_at_keeps_unwrapped_matches() {
+        let term = term_with(40, 5, "see https://kagi.com/ok now");
+
+        let hint_match = regex_match_at(
+            &term,
+            Pos::new(Line(0), Column(6)),
+            &url_regex(),
+            url_hint(),
+        )
+        .expect("no match on an unwrapped link");
+
+        assert_eq!(hint_match.text, "https://kagi.com/ok");
+        assert_eq!(hint_match.start, Pos::new(Line(0), Column(4)));
+        assert_eq!(hint_match.end, Pos::new(Line(0), Column(22)));
+    }
+
+    #[test]
+    fn regex_match_at_ignores_cells_outside_a_match() {
+        let term = term_with(40, 5, "see https://kagi.com/ok now");
+
+        assert!(regex_match_at(
+            &term,
+            Pos::new(Line(0), Column(1)),
+            &url_regex(),
+            url_hint()
+        )
+        .is_none());
+        assert!(regex_match_at(
+            &term,
+            Pos::new(Line(0), Column(30)),
+            &url_regex(),
+            url_hint()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn regex_match_at_accounts_for_double_width_glyphs() {
+        let term = term_with(40, 5, "日本 https://kagi.com/ok");
+
+        let hint_match = regex_match_at(
+            &term,
+            Pos::new(Line(0), Column(8)),
+            &url_regex(),
+            url_hint(),
+        )
+        .expect("no match after a double-width glyph");
+
+        assert_eq!(hint_match.text, "https://kagi.com/ok");
+        assert_eq!(hint_match.start, Pos::new(Line(0), Column(5)));
+        assert_eq!(hint_match.end, Pos::new(Line(0), Column(23)));
+    }
+
+    #[test]
+    fn regex_match_at_stops_at_a_hard_line_break() {
+        let term = term_with(20, 5, "https://kagi.com/aa\r\nbb/index.html");
+
+        let hint_match = regex_match_at(
+            &term,
+            Pos::new(Line(0), Column(3)),
+            &url_regex(),
+            url_hint(),
+        )
+        .expect("no match on the first row");
+
+        assert_eq!(hint_match.text, "https://kagi.com/aa");
+        assert_eq!(hint_match.start, Pos::new(Line(0), Column(0)));
+        assert_eq!(hint_match.end, Pos::new(Line(0), Column(18)));
+    }
+
+    #[test]
+    fn regex_match_at_drops_trailing_delimiters_across_a_wrap() {
+        let url = "https://kagi.com/aaa/bbb/index.html";
+        let term = term_with(20, 5, &format!("{url}."));
+
+        let hint_match = regex_match_at(
+            &term,
+            Pos::new(Line(1), Column(2)),
+            &url_regex(),
+            url_hint(),
+        )
+        .expect("no match on the wrapped row of the link");
+
+        assert_eq!(hint_match.text, url);
+        assert_eq!(hint_match.end, Pos::new(Line(1), Column(14)));
+    }
+
+    #[test]
+    fn test_post_process_hyperlink_uri() {
+        // Test removing trailing parenthesis
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com)"),
+            "https://example.com"
+        );
+
+        // Test removing trailing comma
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com,"),
+            "https://example.com"
+        );
+
+        // Test removing trailing period
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com."),
+            "https://example.com"
+        );
+
+        // Test handling balanced parentheses (should keep them)
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com/path(with)parens"),
+            "https://example.com/path(with)parens"
+        );
+
+        // Test handling unbalanced parentheses
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com/path)"),
+            "https://example.com/path"
+        );
+
+        // Test handling multiple trailing delimiters
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com.'),"),
+            "https://example.com"
+        );
+
+        // Test markdown-style URLs
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com)"),
+            "https://example.com"
+        );
+
+        // Test handling unbalanced brackets
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com/path]"),
+            "https://example.com/path"
+        );
+
+        // Test balanced brackets (should keep them)
+        assert_eq!(
+            post_process_hyperlink_uri("https://example.com/path[with]brackets"),
+            "https://example.com/path[with]brackets"
+        );
+    }
 
     #[test]
     fn test_label_generator() {
